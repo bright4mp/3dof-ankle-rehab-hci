@@ -5,6 +5,8 @@ ankle_hci.py - Therapist-facing HCI prototype for ankle rehabilitation.
 Updated with Windowed App constraints (Fixed Size & No Maximize).
 """
 
+# This code is same as ankle_hci, and same as testingnew26 in linux
+
 import subprocess
 import sys, time, threading, json, math, os, csv
 from datetime import datetime
@@ -203,6 +205,9 @@ class ODriveManager:
         self.active_dof = 0       # 0=DF/PF, 1=INV/EV, 2=ABD/ADD
         self.target_amp = 15.0    # Degrees
 
+        self.loop_benchmark_rows = []
+        self._last_loop_perf_ns = None
+
     def register_callback(self, emitter):
         self.emitter = emitter
 
@@ -285,6 +290,10 @@ class ODriveManager:
     def start(self, dof_index, session_type="Active", num_cycles=10, min_angle=-15.0, max_angle=15.0, all_limits=None):
         if self.running: return
 
+        # Reset benchmark timing for every new session
+        self.loop_benchmark_rows = []
+        self._last_loop_perf_ns = None
+
         # ==================== NEW COMBINE FIX: STORE LIMITS ====================
         # Store the limits for hardware threads
         self.all_limits = all_limits if all_limits else {0: (-15.0, 15.0), 1: (-15.0, 15.0), 2: (-15.0, 15.0)}
@@ -317,7 +326,6 @@ class ODriveManager:
 
         amplitude = (max_angle - min_angle) / 2.0
 
-        # ==================== NEW COMBINE FIX: UPDATE THREAD CALL ====================
         if session_type == "Passive" and dof_index == 3:
             print("Launching custom Passive Combine script (from ankle.py)...")
             # Removed 'amplitude' arg; the loop can read from self.all_limits dynamically
@@ -325,7 +333,6 @@ class ODriveManager:
         else:
             # Passes the custom asymmetric limits cleanly into the target thread loop
             self.thread = threading.Thread(target=self._control_loop, args=(num_cycles, min_angle, max_angle), daemon=True)
-        # =============================================================================
             
         self.thread.start()
 
@@ -370,6 +377,21 @@ class ODriveManager:
         except: pos2_offset = 0.0
 
         while self.running:
+
+            loop_perf_ns = time.perf_counter_ns()
+
+            if self._last_loop_perf_ns is not None:
+                loop_period_ms = (
+                    loop_perf_ns - self._last_loop_perf_ns
+                ) / 1_000_000.0
+
+                self.loop_benchmark_rows.append({
+                    "loop_perf_ns": loop_perf_ns,
+                    "loop_period_ms": loop_period_ms
+                })
+
+            self._last_loop_perf_ns = loop_perf_ns
+            
             now = time.time()
             t = now - self.start_time
 
@@ -397,8 +419,7 @@ class ODriveManager:
                 self.emitter.session_finished.emit()
                 break
 
-            # ==================== INTEGRATED NEW LIMITS FIX ====================
-            # 1. Calculate proper bounds & targets for EACH axis using patient limits
+            # Calculate proper bounds & targets for EACH axis using patient limits
             lim0 = self.all_limits[0]
             amp_0 = (lim0[1] - lim0[0]) / 2.0
             off_0 = (lim0[1] + lim0[0]) / 2.0
@@ -413,9 +434,12 @@ class ODriveManager:
             amp_2 = (lim2[1] - lim2[0]) / 2.0
             off_2 = (lim2[1] + lim2[0]) / 2.0
             ref_2 = off_2 + amp_2 * math.sin(2 * math.pi * 0.2 * t)
-            # ===================================================================
+
+            msg["target_angle_1"] = ref_0   # DF/PF
+            msg["target_angle_2"] = ref_1   # INV/EV
+            msg["target_angle_3"] = ref_2   # ABD/ADD
             
-            # 2. Calculate specific Velocity Feedforward for each axis
+            # Calculate specific Velocity Feedforward for each axis
             ff_vel_0 = amp_0 * (2 * math.pi * 0.2) * math.cos(2 * math.pi * 0.2 * t)
             ff_vel_1 = amp_1 * (2 * math.pi * 0.2) * math.cos(2 * math.pi * 0.2 * t)
             ff_vel_2 = amp_2 * (2 * math.pi * 0.2) * math.cos(2 * math.pi * 0.2 * t)
@@ -477,22 +501,24 @@ class ODriveManager:
             except Exception as e:
                 print(f"Error in Axis 2: {e}")
 
-            # --- NEW: SEND THE MESSAGE TO THE GUI ---
+            msg["emit_perf_ns"] = time.perf_counter_ns()
+
+            # --- SEND THE MESSAGE TO THE GUI ---
             if self.emitter:
                 self.emitter.sample_received.emit(msg)
                 
-            time.sleep(0.01) # Keep the loop running at roughly 100Hz
+            time.sleep(0.01) 
 
     def stop(self):
         """Stops the thread and puts ALL motors into IDLE for safety."""
         self.running = False
         
-        # CRITICAL FIX 1: Prevent thread from trying to kill itself (avoids RuntimeError)
+        # Prevent thread from trying to kill itself (avoids RuntimeError)
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=1.0)
             self.thread = None
         
-        # CRITICAL FIX 2: Add retry loops! Insist on setting motors to IDLE.
+        # retry loops. Insist on setting motors to IDLE.
         if hasattr(self, 'active_axes_info'):
             for info in self.active_axes_info:
                 for _ in range(5):  # Retry up to 5 times
@@ -535,18 +561,18 @@ class ODriveManager:
         self.odrv1 = None
         self.axis = None
 
-        # 3. FORCE GARBAGE COLLECTION (Crucial Step!)
+        # FORCE GARBAGE COLLECTION
         # This forces Python to release the USB handle immediately
         import gc
         gc.collect()
         
-        # 4. Wait for the OS to see the device is free
+        # Wait for the OS to see the device is free
         print("Waiting for USB release...")
         time.sleep(3.0) 
         print("ODrives released.")
 
     def _control_loop(self, num_cycles, min_angle, max_angle):
-        # --- 1. Enter Closed Loop for ALL active axes ---
+        # --- Enter Closed Loop for ALL active axes ---
         for info in self.active_axes_info:
             axis = info['axis']
             try:
@@ -556,7 +582,7 @@ class ODriveManager:
                 except: 
                     pass 
 
-                # NOW we wake up the motor
+                # Waking up the motor
                 axis.requested_state = AXIS_STATE_CLOSED_LOOP_CONTROL
                 time.sleep(0.2)
                 info['start_turns'] = axis.encoder.pos_estimate
@@ -579,7 +605,7 @@ class ODriveManager:
             if t_elapsed >= total_duration:
                 print(f"Session Complete: {num_cycles} cycles reached.")
                 
-                # CRITICAL FIX: Robust retry loop to guarantee motors stop
+                # Robust retry loop to guarantee motors stop
                 for info in self.active_axes_info:
                     for _ in range(5):  # Retry up to 5 times
                         try:
@@ -658,7 +684,7 @@ class ODriveManager:
             if self.emitter:
                 self.emitter.sample_received.emit(msg)
             
-            time.sleep(0.01) # 100Hz
+            time.sleep(0.01)
 
 # -------------------------
 # Processor
@@ -715,7 +741,6 @@ class Processor:
         self.start_time = None
         self.fatigue = False
         self.baseline_peak = None
-        # Active DOF index (0=DF/PF, 1=INV/EV, 2=ABD/ADD)
         self.active_dof = 0
 
     def push_sample(self, msg):
@@ -736,6 +761,10 @@ class Processor:
         iq1 = msg.get("iq_1", 0.0)
         iq2 = msg.get("iq_2", 0.0)
         iq3 = msg.get("iq_3", 0.0)
+
+        target1 = msg.get("target_angle_1", np.nan)
+        target2 = msg.get("target_angle_2", np.nan)
+        target3 = msg.get("target_angle_3", np.nan)
 
         self.angle_buf_1.append(a1)
         self.angle_buf_2.append(a2)
@@ -770,10 +799,13 @@ class Processor:
             "vel_3": v3,
             "iq_1": iq1,
             "iq_2": iq2,
-            "iq_3": iq3
+            "iq_3": iq3,
+
+            "target_angle_1": target1,
+            "target_angle_2": target2,
+            "target_angle_3": target3
         })
 
-        # Use active DOF for repetition detection
         self._try_detect_rep(t)
 
     def _try_detect_rep(self, t):
@@ -960,8 +992,14 @@ class HCIWindow(QWidget):
         self.processor = Processor(sample_rate=200)
         self.history_manager = HistoryManager()
 
+        self.gui_benchmark_rows = []
+        self.telemetry_benchmark_rows = []
+
+        self._last_gui_perf_ns = None
+        self._benchmark_saved = False
+
         self.emitter = DataEmitter(self)
-        self.emitter.sample_received.connect(self.processor.push_sample)
+        self.emitter.sample_received.connect(self.handle_sample)
         self.comm.register_callback(self.emitter)
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_ui)
@@ -971,9 +1009,6 @@ class HCIWindow(QWidget):
 
         self.start_btn.setObjectName("start_btn") # Makes Start button Green
         self.stop_btn.setObjectName("stop_btn")   # Makes Stop button Red
-        # -------------------------
-        # CONNECT TO ODRIVES AFTER UI IS BUILT
-        # -------------------------
 
         result = self.comm.connect()
 
@@ -997,6 +1032,31 @@ class HCIWindow(QWidget):
             self.conn_label.setStyleSheet("color: red; font-weight: bold;")
             self.start_btn.setEnabled(False)
 
+    def handle_sample(self, msg):
+        """
+        Receives telemetry emitted by the hardware-control thread.
+        Measures software transfer latency before forwarding the
+        sample to the normal Processor.
+        """
+
+        receive_perf_ns = time.perf_counter_ns()
+
+        emit_perf_ns = msg.get("emit_perf_ns", None)
+
+        if emit_perf_ns is not None:
+            latency_ms = (
+                receive_perf_ns - emit_perf_ns
+            ) / 1_000_000.0
+
+            self.telemetry_benchmark_rows.append({
+                "emit_perf_ns": emit_perf_ns,
+                "receive_perf_ns": receive_perf_ns,
+               "control_to_gui_latency_ms": latency_ms
+            })
+
+        # Continue the ORIGINAL processing path
+        self.processor.push_sample(msg)
+
     def _build_ui(self):
         # MAIN LAYOUT (Horizontal: Left Controls, Right Graphs)
         layout_main = QHBoxLayout(self)
@@ -1005,12 +1065,12 @@ class HCIWindow(QWidget):
         col_left = QVBoxLayout()
         col_left.setContentsMargins(10, 10, 10, 10)
         
-        # 1. Connection Header
+        # Connection Header
         self.conn_label = QLabel("Robot: Disconnected")
         self.conn_label.setStyleSheet("font-weight: bold; color: #8b949e;")
         col_left.addWidget(self.conn_label)
 
-        # 2. Session Box (Inputs)
+        # Session Box (Inputs)
         box_session = QGroupBox("Session")
         form = QFormLayout()
         self.patient_name = QLineEdit("Test Patient")
@@ -1022,7 +1082,7 @@ class HCIWindow(QWidget):
         box_session.setLayout(form)
         col_left.addWidget(box_session)
 
-        # 3. Movement Box (DOF)
+        # Movement Box (DOF)
         box_dof = QGroupBox("Motors / DOF")
         vbox_dof = QVBoxLayout()
         self.rb_df_pf = QRadioButton("Dorsiflexion / Plantarflexion")
@@ -1072,7 +1132,7 @@ class HCIWindow(QWidget):
         box_dof.setLayout(vbox_dof)
         col_left.addWidget(box_dof)
 
-        # 4. Action Buttons
+        # Action Buttons
         btn_layout = QHBoxLayout()
         self.start_btn = QPushButton("START")
         self.stop_btn = QPushButton("STOP / IDLE")
@@ -1082,11 +1142,11 @@ class HCIWindow(QWidget):
         btn_layout.addWidget(self.stop_btn)
         col_left.addLayout(btn_layout)
 
-        # 5. Event Log (Modular bottom)
+        # Event Log (Modular bottom)
         self.box_log = QGroupBox("Event Log")
         self.box_log.setObjectName("EventLogBox")
         
-        # 1. Set a maximum height to force it to be shorter (e.g., 250 pixels)
+        # Set a maximum height to force it to be shorter (e.g., 250 pixels)
         self.box_log.setMaximumHeight(400) 
         
         log_layout = QVBoxLayout()
@@ -1252,9 +1312,7 @@ class HCIWindow(QWidget):
         w.setLayout(v)
         return w
 
-    # ==============================
-    # DOF HELPER FUNCTIONS (ADD HERE)
-    # ==============================
+    # DOF HELPER FUNCTIONS
     def get_selected_dof(self):
         if self.rb_df_pf.isChecked():
             return "DF_PF"
@@ -1273,9 +1331,7 @@ class HCIWindow(QWidget):
             "COMBINE":3
         }[self.get_selected_dof()]
 
-    # ==============================
     # INPUT PANEL LOCK / UNLOCK
-    # ==============================
     def set_input_panel_enabled(self, enabled: bool):
         """Disables/Enables input fields during a running session."""
         widgets = [
@@ -1294,9 +1350,7 @@ class HCIWindow(QWidget):
                  w.setEnabled(enabled)
             elif w is not None:
                  w.setEnabled(enabled)
-    # ==============================
     # START / STOP BUTTON STATE
-    # ==============================
     def update_session_buttons(self, running: bool):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
@@ -1376,20 +1430,36 @@ class HCIWindow(QWidget):
         return w
     
     def update_ui(self):
+
+        if self.running:
+            gui_perf_ns = time.perf_counter_ns()
+
+            if self._last_gui_perf_ns is not None:
+                gui_interval_ms = (
+                    gui_perf_ns - self._last_gui_perf_ns
+                ) / 1_000_000.0
+
+                self.gui_benchmark_rows.append({
+                    "gui_perf_ns": gui_perf_ns,
+                    "gui_interval_ms": gui_interval_ms
+                })
+
+            self._last_gui_perf_ns = gui_perf_ns
+        
         t, angles, torques, vels = self.processor.get_live_series()
         if not t or self.processor.start_time is None: return
 
-        # 1. Calculate time relative to session start
+        # Calculate time relative to session start
         xs = np.array(t) - self.processor.start_time
         
-        # 2. RIGHT-TO-LEFT SCROLLING LOGIC
+        # RIGHT-TO-LEFT SCROLLING LOGIC
         window_size = 10.0 # Show the last 10 seconds
         now = xs[-1]
         
         xmin = now - window_size
         xmax = now
         
-        # 3. Update the curves
+        # Update the curves
         idx = self.processor.active_dof
         for i in range(3):
             # Optimized: Convert to numpy once
@@ -1413,8 +1483,8 @@ class HCIWindow(QWidget):
             else:
                 self.target_curves[i].setData([], [])
 
-        # 4. APPLY THE SCROLL
-        # We only need to set it on the first plot; others follow due to setXLink
+        # APPLY THE SCROLL
+        # set it on the first plot; others follow due to setXLink
         if len(self.all_plots) > 0:
             self.all_plots[0].setXRange(xmin, xmax, padding=0)
 
@@ -1464,7 +1534,6 @@ class HCIWindow(QWidget):
             self.report_log.append("⚠️ STOP SESSION before calibrating.")
             return
 
-        # UPDATE THIS PATH
         CALIBRATION_SCRIPT_PATH = "/home/bright/Downloads/calibration.py"
 
         if not os.path.exists(CALIBRATION_SCRIPT_PATH):
@@ -1475,14 +1544,14 @@ class HCIWindow(QWidget):
         self.conn_label.setText("Status: Calibrating (Please Wait)...")
         self.conn_label.setStyleSheet("color: orange; font-weight: bold;")
         
-        # 1. Disconnect our handles to be safe
+        # Disconnect our handles to be safe
         self.report_log.append("Releasing internal ODrive handles...")
         self.comm.disconnect()
         
         # Force UI update so the user sees the message before the freeze
         QApplication.processEvents() 
 
-        # 2. Run the external script using exec()
+        # Run the external script using exec()
         # This runs the code in THIS process, avoiding the USB lock error.
         self.report_log.append("Executing calibration logic...")
         
@@ -1512,7 +1581,7 @@ class HCIWindow(QWidget):
             import traceback
             traceback.print_exc()
 
-        # 3. Reconnect automatically
+        # Reconnect automatically
         self.report_log.append("Reconnecting to hardware...")
         QApplication.processEvents()
         
@@ -1547,6 +1616,13 @@ class HCIWindow(QWidget):
         self.set_input_panel_enabled(False)
         self.update_session_buttons(True)
         self.processor = Processor(sample_rate=100)
+
+        # Reset benchmark data for this run
+        self.gui_benchmark_rows = []
+        self.telemetry_benchmark_rows = []
+        self._last_gui_perf_ns = None
+        self._benchmark_saved = False
+
         dof_idx = self.get_dof_index()
         self.processor.active_dof = dof_idx
 
@@ -1555,7 +1631,7 @@ class HCIWindow(QWidget):
             self.emitter.session_finished.disconnect()
         except:
             pass
-        self.emitter.sample_received.connect(self.processor.push_sample)
+        self.emitter.sample_received.connect(self.handle_sample)
         self.emitter.session_finished.connect(self.handle_natural_session_complete)
 
         self.processor.session_type = session_type
@@ -1588,13 +1664,11 @@ class HCIWindow(QWidget):
         
         # Set both window and hardware tracker states to active
         self.running = True 
-        self.timer.start(30)
+        self.timer.start(120)
 
     def start_rom_assessment(self):
         """
-        Step 1 of 3: Initiate the ROM Wizard. 
-        Puts the selected axes into IDLE mode to allow manual back-driving, 
-        and instructs the therapist to align the ankle.
+        Initiate the ROM Wizard. 
         """
         if self.comm.running: 
             self.report_log.append("⚠️ Cannot run ROM assessment while a session is active!")
@@ -1641,9 +1715,7 @@ class HCIWindow(QWidget):
 
     def tare_rom_assessment(self):
         """
-        Step 2 of 3: Zero-reference capture.
-        Saves the current encoder counts as the 0.0-degree baseline and
-        starts recording the range of movement.
+        Zero-reference capture.
         """
         self.report_log.append("\n=== Range of Motion Wizard: Step 2 of 3 ===")
         self.report_log.append("ACTION: Neutral baseline zeroed!")
@@ -1684,7 +1756,7 @@ class HCIWindow(QWidget):
     def track_live_human_rom(self):
         """
         Active Boundary Monitor.
-        Calculates deflection angles relative to the captured offsets and updates spinboxes.
+        
         """
         try:
             for axis, idx in self.rom_active_axes:
@@ -1718,9 +1790,8 @@ class HCIWindow(QWidget):
 
     def save_rom_assessment(self):
         """
-        Step 3 of 3: Complete ROM Wizard.
-        Stops boundary tracking, applies a safety buffer, saves limits, 
-        and restores default real-time telemetry rendering.
+        Complete ROM Wizard.
+        
         """
         self.timer.stop()
         try:
@@ -1766,7 +1837,7 @@ class HCIWindow(QWidget):
 
         # Re-enable the standard real-time scrolling plot telemetry loops
         self.timer.timeout.connect(self.update_ui)
-        self.timer.start(30)
+        self.timer.start(120)
         
         # Revert button back to start state
         self.rom_wizard_btn.setText(" Measure Patient ROM")
@@ -1774,12 +1845,87 @@ class HCIWindow(QWidget):
         self.rom_wizard_btn.clicked.disconnect()
         self.rom_wizard_btn.clicked.connect(self.start_rom_assessment)
 
+    def save_performance_benchmark(self):
+        """
+        Saves raw benchmark measurements for publication-quality
+        reproducibility of the real-time performance results.
+        """
+
+        if self._benchmark_saved:
+            return
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        output_dir = os.path.join(
+            os.getcwd(),
+            "benchmark_logs"
+        )
+
+        os.makedirs(output_dir, exist_ok=True)
+
+        # --------------------------------------------
+        # Actual hardware/control-loop periods
+        # --------------------------------------------
+        loop_path = os.path.join(
+            output_dir,
+            f"control_loop_timing_{timestamp}.csv"
+        )
+
+        pd.DataFrame(
+            self.comm.loop_benchmark_rows
+        ).to_csv(loop_path, index=False)
+
+        # --------------------------------------------
+        # Actual GUI callback periods
+        # --------------------------------------------
+        gui_path = os.path.join(
+            output_dir,
+            f"gui_refresh_timing_{timestamp}.csv"
+        )
+
+        pd.DataFrame(
+            self.gui_benchmark_rows
+        ).to_csv(gui_path, index=False)
+
+        # --------------------------------------------
+        # Control-thread-to-GUI latency
+        # --------------------------------------------
+        latency_path = os.path.join(
+            output_dir,
+            f"telemetry_latency_{timestamp}.csv"
+        )
+
+        pd.DataFrame(
+            self.telemetry_benchmark_rows
+        ).to_csv(latency_path, index=False)
+
+        # --------------------------------------------
+        # Full target-versus-measured trajectory
+        # --------------------------------------------
+        trajectory_path = os.path.join(
+            output_dir,
+            f"trajectory_benchmark_{timestamp}.csv"
+        )
+
+        self.processor.export_csv(trajectory_path)
+
+        self._benchmark_saved = True
+
+        print("\n=== PERFORMANCE BENCHMARK SAVED ===")
+        print(f"Control-loop timing: {loop_path}")
+        print(f"GUI timing:          {gui_path}")
+        print(f"Telemetry latency:   {latency_path}")
+        print(f"Trajectory data:     {trajectory_path}")
+        print("===================================\n")
+
     def stop_session(self):
       
         if not self.comm.running: return 
         
         self.comm.stop()
         self.timer.stop()
+        # Save whatever benchmark data were collected before manual stop
+        self.save_performance_benchmark()
         self.conn_label.setText("Robot: Disconnected")
         self.running = False
 
@@ -1902,6 +2048,7 @@ class HCIWindow(QWidget):
                     if abs(diff) < 1e-2: return f" • {label}: Unchanged (0.0%)"
                     return f" • {label}: {curr:.1f} vs Previous {old_val:.1f} -> {sign}{diff:.1f}% ({status})"
 
+                # FIX: Match the actual exact keys found in your CSV file ('ROM', 'PeakTorque', 'RMSE')
                 self.text_session_report.append(calculate_diff(summary['ROM'], prev.get('ROM'), "Range of Motion"))
                 self.text_session_report.append(calculate_diff(summary['peak_torque'], prev.get('PeakTorque'), "Peak Torque"))
                 self.text_session_report.append(calculate_diff(summary['rmse'], prev.get('RMSE'), "Accuracy (RMSE)", better_is_higher=False))
@@ -1929,6 +2076,9 @@ class HCIWindow(QWidget):
 
         self.set_input_panel_enabled(True)
         self.update_session_buttons(False)
+
+        # Save raw performance logs before generating summary
+        self.save_performance_benchmark()
 
         self.compile_session_summary()
 
